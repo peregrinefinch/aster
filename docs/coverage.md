@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Abstract-form coverage
 
 Aster targets the code-generating forms in the [OTP 29 abstract format reference](https://www.erlang.org/doc/apps/erts/absform.html).

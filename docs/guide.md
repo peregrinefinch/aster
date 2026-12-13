@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Generating a module
 
 Suppose your frontend has already worked out that the line `double x = x + x`

@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: Apache-2.0 -->
 # Aster
 
 [![Package Version](https://img.shields.io/hexpm/v/aster?style=for-the-badge&color=75618E)](https://hex.pm/packages/aster)
