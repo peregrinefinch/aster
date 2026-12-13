@@ -1,0 +1,485 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module aster_test
+
+import aster
+import pooka/string
+
+test "renders actual Erlang forms with source annotations" {
+  let body = aster.binary(3, "+", aster.integer(3, 40), aster.integer(3, 2))
+  let function = aster.Function(
+    "answer",
+    0,
+    3,
+    [aster.clause(3, [], [], [body])]
+  )
+  let program = aster.empty_module("aster_example").with_function(function).with_export(
+    "answer",
+    0
+  )
+  let assert Ok(text) = aster.render(program)
+  assert text == "{attribute,1,module,aster_example}.\n{attribute,1,export,[{answer,0}]}.\n{function,3,answer,0,[{clause,3,[],[],[{op,3,'+',{integer,3,40},{integer,3,2}}]}]}.\n"
+}
+
+test "compiles multiple clauses with variables, a guard, and a remote call" {
+  let value = aster.variable(5, "Value")
+  let guard = aster.remote_call(5, "erlang", "is_integer", [value])
+  let numeric = aster.clause(
+    5,
+    [aster.pattern_variable(5, "Value")],
+    [[guard]],
+    [value]
+  )
+  let other = aster.clause(
+    6,
+    [aster.wildcard(6)],
+    [],
+    [aster.atom(6, "unknown")]
+  )
+  let function = aster.Function("classify", 1, 5, [numeric, other])
+  let program = aster.empty_module("aster_example").with_function(function).with_export(
+    "classify",
+    1
+  )
+  let assert Ok(beam) = aster.compile(program)
+  assert beam.module_name == "aster_example"
+  assert beam.warnings == []
+}
+
+test "reports undefined exports through OTP diagnostics" {
+  let program = aster.empty_module("aster_example").with_export("missing", 0)
+  let assert Error(failure) = aster.compile(program)
+  let assert [message] = failure.errors
+  assert message.line == Some(1)
+  assert string.contains(message.text, "missing/0")
+}
+
+test "preserves warnings when a module still compiles" {
+  let body = aster.clause(
+    2,
+    [aster.pattern_variable(2, "Unused")],
+    [],
+    [aster.integer(2, 1)]
+  )
+  let program = aster.empty_module("aster_example")
+    .with_function(aster.Function("constant", 1, 2, [body]))
+    .with_export("constant", 1)
+  let assert Ok(beam) = aster.compile(program)
+  let assert [warning] = beam.warnings
+  assert warning.line == Some(2)
+  assert string.contains(warning.text, "Unused")
+}
+
+test "rejects an atom whose name exceeds Erlang's limit" {
+  let program = aster.empty_module(string.repeat("a", 256))
+  let assert Error(_) = aster.render(program)
+  let assert Error(failure) = aster.compile(program)
+  let assert [message] = failure.errors
+  assert message.line == None
+}
+
+test "compiles anonymous calls, maps, matches, and case expressions" {
+  let item = aster.variable(3, "Item")
+  let identity = aster.anonymous(
+    3,
+    [aster.clause(3, [aster.pattern_variable(3, "Item")], [], [item])]
+  )
+  let bytes = aster.bit_literal(4, <<65, 66>>)
+  let items = aster.proper_list(4, [bytes, aster.float(4, 2.5)])
+  let pattern = aster.pattern_cons(
+    4,
+    aster.pattern_variable(4, "Head"),
+    aster.wildcard(4)
+  )
+  let bound = aster.bind(4, pattern, items)
+  let result = aster.case_of(
+    5,
+    aster.call(5, identity, [aster.variable(5, "Head")]),
+    [
+      aster.clause(5, [aster.wildcard(5)], [], [
+        aster.map(5, [#(aster.atom(5, "result"), aster.string(5, "done"))])
+      ])
+    ]
+  )
+  let function = aster.Function(
+    "run",
+    0,
+    3,
+    [aster.clause(3, [], [], [bound, result])]
+  )
+  let program = aster.empty_module("aster_example").with_function(function).with_export(
+    "run",
+    0
+  )
+  let assert Ok(beam) = aster.compile(program)
+  assert beam.module_name == "aster_example"
+}
+
+test "compiles binary constructions and patterns with sized segments" {
+  let packed = aster.bitstring(3, [
+    aster.bitstring_segment(
+      3,
+      aster.integer(3, 6),
+      Some(aster.integer(3, 5)),
+      []
+    ),
+    aster.bitstring_segment(
+      3,
+      aster.variable(3, "Rest"),
+      None,
+      ["binary"]
+    )
+  ])
+  let pattern = aster.pattern_bitstring(4, [
+    aster.pattern_bitstring_segment(
+      4,
+      aster.pattern_variable(4, "Head"),
+      Some(aster.pattern_integer(4, 5)),
+      []
+    ),
+    aster.pattern_bitstring_segment(
+      4,
+      aster.pattern_variable(4, "Tail"),
+      None,
+      ["binary"]
+    )
+  ])
+  let body = aster.case_of(5, packed, [
+    aster.clause(5, [pattern], [], [aster.variable(5, "Head")])
+  ])
+  let function = aster.Function("unpack", 1, 3, [
+    aster.clause(3, [aster.pattern_variable(3, "Rest")], [], [body])
+  ])
+  let program = aster.empty_module("aster_example").with_function(function).with_export(
+    "unpack",
+    1
+  )
+  let assert Ok(text) = aster.render(program)
+  assert string.contains(text, "{bin,3,")
+  assert string.contains(
+    text,
+    "{bin_element,3,{integer,3,6},{integer,3,5},default}"
+  )
+  let assert Ok(beam) = aster.compile(program)
+  assert beam.module_name == "aster_example"
+}
+
+test "uses the supplied source path in diagnostics" {
+  let program = aster.empty_module("aster_example")
+    .with_source("example.sprig")
+    .with_export("missing", 0)
+  let assert Error(failure) = aster.compile(program)
+  let assert [message] = failure.errors
+  assert message.file == "example.sprig"
+}
+
+test "compiles attributes, fun references, receive, and try" {
+  let tagged = aster.fun_reference(3, "tagged", 1)
+  let remote = aster.fun_remote_reference(3, "lists", "map", 2)
+  let received = aster.receive_after(
+    4,
+    [
+      aster.clause(
+        4,
+        [aster.pattern_variable(4, "Msg")],
+        [],
+        [aster.variable(4, "Msg")]
+      )
+    ],
+    aster.integer(4, 0),
+    [aster.atom(4, "timeout")]
+  )
+  let handler = aster.clause(
+    5,
+    [aster.pattern_tuple(5, [
+      aster.pattern_atom(5, "throw"),
+      aster.pattern_variable(5, "Reason"),
+      aster.wildcard(5)
+    ])],
+    [],
+    [aster.variable(5, "Reason")]
+  )
+  let attempted = aster.try_of(
+    5,
+    [aster.remote_call(5, "erlang", "throw", [aster.atom(5, "boom")])],
+    [],
+    [handler],
+    [aster.atom(5, "ok")]
+  )
+  let function = aster.Function("run", 0, 3, [
+    aster.clause(3, [], [], [tagged, remote, received, attempted])
+  ])
+  let tagged_fn = aster.Function("tagged", 1, 3, [
+    aster.clause(
+      3,
+      [aster.pattern_variable(3, "Value")],
+      [],
+      [aster.variable(3, "Value")]
+    )
+  ])
+  let program = aster.empty_module("aster_example")
+    .with_function(tagged_fn)
+    .with_function(function)
+    .with_export("run", 0)
+    .with_attribute("vsn", [aster.integer(1, 7)])
+  let assert Ok(text) = aster.render(program)
+  assert string.contains(text, "{attribute,1,vsn,[7]}")
+  assert string.contains(text, "{'fun',3,{function,tagged,1}}")
+  let assert Ok(beam) = aster.compile(program)
+  assert beam.module_name == "aster_example"
+}
+
+external _Parser from erlang "aster_test_ffi" {
+  compare(bytes: BitArray, source: String) -> Result(Nil, String)
+}
+
+_matches_parser(program: aster.Module, source: String) {
+  let assert Ok(bytes) = aster.encode(program)
+  assert _Parser.compare(bytes, "-module(coverage).\n-export([]).\n" + source) == Ok(
+    Nil
+  )
+  let assert Ok(_) = aster.compile(program)
+}
+
+_function(name: String, parameters: List(aster.Pattern), body: List(aster.Expr)) -> aster.Function {
+  aster.Function(
+    name,
+    _length(parameters),
+    1,
+    [aster.clause(1, parameters, [], body)]
+  )
+}
+
+_length(values: List(a)) -> Int {
+  match values {
+    [] -> 0
+    [_, ..rest] -> 1 + _length(rest)
+  }
+}
+
+test "blocks, exact map updates, dynamic remote calls and conditional matches agree with OTP" {
+  let m = aster.variable(1, "M")
+  let f = aster.variable(1, "F")
+  let x = aster.variable(1, "X")
+  let key = aster.atom(1, "key")
+  let updated = aster.map_update(
+    1,
+    x,
+    [aster.map_exact(1, key, aster.integer(1, 2))]
+  )
+  let call = aster.remote_apply(1, m, f, [updated])
+  let branch = aster.if_of(
+    1,
+    [aster.clause(1, [], [[aster.atom(1, "true")]], [call])]
+  )
+  let condition = aster.maybe_match(
+    1,
+    aster.pattern_atom(1, "ok"),
+    aster.catch_expression(1, branch)
+  )
+  let expr = aster.maybe(
+    1,
+    [condition],
+    [aster.clause(1, [aster.wildcard(1)], [], [aster.atom(1, "error")])]
+  )
+  let program = aster.empty_module("coverage").with_function(
+    _function(
+      "go",
+      [
+        aster.pattern_variable(1, "M"),
+        aster.pattern_variable(1, "F"),
+        aster.pattern_variable(1, "X")
+      ],
+      [aster.block(1, [expr])]
+    )
+  )
+  _matches_parser(
+    program,
+    "go(M,F,X) -> begin maybe ok ?= catch if true -> M:F(X#{key := 2}) end else _ -> error end end."
+  )
+}
+
+test "every comprehension generator shape agrees with OTP" {
+  let x = aster.variable(1, "X")
+  let y = aster.variable(1, "Y")
+  let xs = aster.variable(1, "Xs")
+  let ys = aster.variable(1, "Ys")
+  let px = aster.pattern_variable(1, "X")
+  let py = aster.pattern_variable(1, "Y")
+  let bytes = aster.pattern_bitstring(
+    1,
+    [
+      aster.pattern_segment(
+        1,
+        px,
+        Some(aster.integer(1, 1)),
+        [aster.segment_flag("integer"), aster.segment_sized_flag("unit", 8)]
+      )
+    ]
+  )
+  let zipped = aster.zip(
+    1,
+    [
+      aster.list_generator(1, px, xs, False),
+      aster.list_generator(1, py, ys, True)
+    ]
+  )
+  let filtered = aster.filter(aster.binary(1, ">", x, aster.integer(1, 0)))
+  let list = aster.list_comprehension(1, [x, y], [zipped, filtered])
+  let bits = aster.bitstring_comprehension(
+    1,
+    aster.bitstring(1, [aster.segment(1, x, None, [])]),
+    [aster.bitstring_generator(1, bytes, xs, True)]
+  )
+  let bits_loose = aster.bitstring_comprehension(
+    1,
+    aster.bitstring(1, [aster.segment(1, x, None, [])]),
+    [aster.bitstring_generator(1, bytes, xs, False)]
+  )
+  let field = aster.map_association(1, x, y)
+  let maps = aster.map_comprehension(
+    1,
+    [field, aster.map_association(1, y, x)],
+    [aster.map_generator(1, px, py, ys, False)]
+  )
+  let maps_strict = aster.map_comprehension(
+    1,
+    [field],
+    [aster.map_generator(1, px, py, ys, True)]
+  )
+  let body = aster.tuple(1, [list, bits, bits_loose, maps, maps_strict])
+  let program = aster.empty_module("coverage").with_function(
+    _function(
+      "go",
+      [aster.pattern_variable(1, "Xs"), aster.pattern_variable(1, "Ys")],
+      [body]
+    )
+  )
+  _matches_parser(
+    program,
+    "go(Xs,Ys) -> {[X,Y || X <- Xs && Y <:- Ys, X > 0], << <<X>> || <<X:1/integer-unit:8>> <:= Xs >>, << <<X>> || <<X:1/integer-unit:8>> <= Xs >>, #{X => Y,Y => X || X := Y <- Ys}, #{X => Y || X := Y <:- Ys}}."
+  )
+}
+
+test "record declarations, matches, updates and access agree with OTP" {
+  let int = aster.builtin_type(1, "integer", [])
+  let record = aster.record_declaration(1, "item", [
+    aster.record_field(1, "plain", None, None),
+    aster.record_field(1, "defaulted", Some(aster.integer(1, 1)), None),
+    aster.record_field(1, "typed", None, Some(int)),
+    aster.record_field(1, "both", Some(aster.integer(1, 2)), Some(int))
+  ])
+  let px = aster.pattern_variable(1, "X")
+  let pat = aster.pattern_record(
+    1,
+    "item",
+    [aster.record_pattern_value(1, "typed", px)]
+  )
+  let x = aster.variable(1, "X")
+  let created = aster.record(1, "item", [aster.record_value(1, "typed", x)])
+  let updated = aster.record_update(
+    1,
+    created,
+    "item",
+    [aster.record_value(1, "both", x)]
+  )
+  let result = aster.tuple(
+    1,
+    [
+      aster.record_access(1, updated, "item", "both"),
+      aster.record_index(1, "item", "typed")
+    ]
+  )
+  let program = aster.empty_module("coverage").with_declaration(record).with_function(
+    _function("go", [pat], [result])
+  )
+  _matches_parser(
+    program,
+    "-record(item,{plain,defaulted=1,typed::integer(),both=2::integer()}).\ngo(#item{typed=X}) -> {(#item{typed=X}#item{both=X})#item.both,#item.typed}."
+  )
+}
+
+test "named types, constrained specs and callbacks agree with OTP" {
+  let int = aster.builtin_type(1, "integer", [])
+  let x = aster.type_variable(1, "X")
+  let item = aster.type_declaration(
+    1,
+    "item",
+    ["X"],
+    aster.builtin_type(1, "tuple", [x, int]),
+    True
+  )
+  let signature = aster.function_type(
+    1,
+    [aster.annotated_type(1, "Value", x)],
+    aster.user_type(1, "item", [x])
+  )
+  let spec = aster.specification(
+    1,
+    None,
+    "go",
+    1,
+    [aster.constrained_type(1, signature, [aster.type_constraint(1, "X", int)])]
+  )
+  let callback = aster.callback(
+    1,
+    "lookup",
+    1,
+    [
+      aster.function_type(
+        1,
+        [aster.any_map_type(1)],
+        aster.remote_type(1, "erlang", "timestamp", [])
+      )
+    ]
+  )
+  let program = aster.empty_module("coverage")
+    .with_declaration(item)
+    .with_declaration(spec)
+    .with_declaration(callback)
+    .with_function(
+    _function(
+      "go",
+      [aster.pattern_variable(1, "X")],
+      [aster.tuple(1, [aster.variable(1, "X"), aster.integer(1, 1)])]
+    )
+  )
+  _matches_parser(
+    program,
+    "-opaque item(X) :: {X, integer()}.\n-spec go(Value :: X) -> item(X) when X :: integer().\n-callback lookup(map()) -> erlang:timestamp().\ngo(X) -> {X,1}."
+  )
+}
+
+test "attribute payloads match parsed literal Erlang terms" {
+  let payload = aster.tuple(
+    1,
+    [aster.atom(1, "tag"), aster.proper_list(1, [aster.integer(1, 42)])]
+  )
+  let program = aster.empty_module("coverage")
+    .with_declaration(aster.file(1, "input.erl", 1))
+    .with_declaration(aster.attribute(1, "metadata", payload))
+    .with_declaration(
+    aster.import_functions(1, "lists", [aster.Export("reverse", 1)])
+  )
+    .with_function(
+    _function("go", [], [aster.local_call(1, "reverse", [aster.nil(1)])])
+  )
+  _matches_parser(
+    program,
+    "-file(\"input.erl\", 1).\n-metadata({tag,[42]}).\n-import(lists,[reverse/1]).\ngo() -> reverse([])."
+  )
+}
+
+test "map types distinguish required keys from optional keys" {
+  let int = aster.builtin_type(1, "integer", [])
+  let shape = aster.builtin_type(1, "map", [
+    aster.map_field_type(1, aster.type_atom(1, "count"), int, True),
+    aster.map_field_type(1, aster.type_atom(1, "max"), int, False)
+  ])
+  let program = aster.empty_module("coverage")
+    .with_declaration(aster.type_declaration(1, "counted", [], shape, False))
+  _matches_parser(
+    program,
+    "-type counted() :: #{count := integer(), max => integer()}."
+  )
+}

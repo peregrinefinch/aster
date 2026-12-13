@@ -1,0 +1,21 @@
+name = "aster"
+version = "1.0.0"
+description = "Build Erlang abstract forms from Pooka"
+
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "aster" }
+links = [{ title = "Compiler", href = "https://github.com/pooka-lang/pooka" }]
+
+[dependencies]
+pooka_stdlib = ">= 0.4.1 and < 1.0.0"
+
+[[documentation.pages]]
+title = "Generating a module"
+path = "guide.html"
+source = "docs/guide.md"
+
+[[documentation.pages]]
+title = "Abstract-form coverage"
+path = "coverage.html"
+source = "docs/coverage.md"

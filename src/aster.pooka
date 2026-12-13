@@ -1,0 +1,1195 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Assemble Erlang abstract forms, inspect them, or compile them to BEAM bytes.
+//// Line numbers belong to the source language being compiled.
+////
+//// A frontend can turn the same module into readable terms, ETF, or BEAM.
+//// Keep one tree and choose the output when you need it.
+////
+//// ```pooka
+//// module main
+////
+//// import aster
+////
+//// main() {
+////   let body = aster.clause(2, [], [], [aster.atom(2, "ready")])
+////   let program = aster.empty_module("status")
+////     .with_export("check", 0)
+////     .with_function(aster.Function("check", 0, 2, [body]))
+////   let assert Ok(forms) = aster.render(program)
+////   echo forms
+//// }
+//// ```
+////
+//// https://www.erlang.org/doc/apps/erts/absform.html
+module aster
+
+import pooka/list
+
+// The Erlang bridge owns the wire representation. Builders keep the Erlang
+// tuple layouts here so they can be read beside the abstract-form spec.
+/// The bridge representation of a term. Use the builders to create it.
+class FormTerm {}
+
+class Expr(term: FormTerm)
+
+class Pattern(term: FormTerm)
+
+class Clause(term: FormTerm)
+
+class BitstringSegment(term: FormTerm)
+
+class Function(name: String, arity: Int, line: Int, clauses: List(Clause))
+
+class Export(name: String, arity: Int)
+
+/// A module attribute ready to sit beside the function forms.
+class Declaration(term: FormTerm)
+
+/// An Erlang type expression used by type declarations and specs.
+class TypeForm(term: FormTerm)
+
+/// A record declaration field, with an optional default and type.
+class RecordField(term: FormTerm)
+
+/// A field assignment used by a record expression or pattern.
+class RecordValue(term: FormTerm)
+
+/// One map association with an insertion or exact update operator.
+class MapField(term: FormTerm)
+
+/// A comprehension filter, generator, or zipped group.
+class Qualifier(term: FormTerm)
+
+/// A bitstring flag or integer-valued flag.
+class BitstringType(term: FormTerm)
+
+/// A flag such as `integer`, `little` or `unsigned`.
+segment_flag(name: String) -> BitstringType {
+  BitstringType(_Otp.atom(name))
+}
+
+/// A flag with a numeric argument, such as `unit:8`.
+segment_sized_flag(name: String, value: Int) -> BitstringType {
+  BitstringType(_Otp.tuple([_Otp.atom(name), _Otp.value(value)]))
+}
+
+class Module(
+  name: String,
+  functions_reversed: List(Function),
+  exports_reversed: List(Export),
+  source: Option(String),
+  attributes_reversed: List(FormTerm)
+) {
+  with_function(value: Function) -> Module {
+    Module(
+      name,
+      [value, ..functions_reversed],
+      exports_reversed,
+      source,
+      attributes_reversed
+    )
+  }
+
+  with_source(path: String) -> Module {
+    Module(
+      name,
+      functions_reversed,
+      exports_reversed,
+      Some(path),
+      attributes_reversed
+    )
+  }
+
+  with_export(function_name: String, arity: Int) -> Module {
+    Module(
+      name,
+      functions_reversed,
+      [Export(function_name, arity), ..exports_reversed],
+      source,
+      attributes_reversed
+    )
+  }
+
+  with_attribute(attribute_name: String, values: List(Expr)) -> Module {
+    Module(
+      name,
+      functions_reversed,
+      exports_reversed,
+      source,
+      [
+        _attribute(
+          1,
+          attribute_name,
+          _Otp.value(list.map(_expressions(values), _Otp.literal))
+        ),
+        ..attributes_reversed
+      ]
+    )
+  }
+
+  /// Add a module declaration such as a record, a type, or a spec.
+  with_declaration(value: Declaration) -> Module {
+    Module(
+      name,
+      functions_reversed,
+      exports_reversed,
+      source,
+      [value.term, ..attributes_reversed]
+    )
+  }
+}
+
+class Message(
+  file: String,
+  line: Option(Int),
+  column: Option(Int),
+  text: String
+)
+
+class Beam(module_name: String, bytes: BitArray, warnings: List(Message))
+
+class CompileError(errors: List(Message), warnings: List(Message))
+
+external _Otp from erlang "aster_ffi" {
+  value(value: a) -> FormTerm
+
+  atom(name: String) -> FormTerm
+
+  bit_literal(line: Int, bytes: BitArray) -> FormTerm
+
+  characters(text: String) -> FormTerm
+
+  tuple(elements: List(FormTerm)) -> FormTerm
+
+  literal(term: FormTerm) -> FormTerm
+
+  encode(forms: List(FormTerm)) -> Result(BitArray, String)
+
+  render(forms: List(FormTerm)) -> Result(String, String)
+
+  compile(forms: List(FormTerm)) -> Result(
+    #(String, BitArray, List(#(String, Option(Int), Option(Int), String))),
+    #(
+      List(#(String, Option(Int), Option(Int), String)),
+      List(#(String, Option(Int), Option(Int), String))
+    )
+  )
+}
+
+empty_module(name: String) -> Module {
+  Module(name, [], [], None, [])
+}
+
+/// Module, export and function forms are emitted in that order.
+/// https://www.erlang.org/doc/apps/erts/absform.html#module-declarations-and-forms
+_forms(value: Module) -> List(FormTerm) {
+  let name = _node("attribute", 1, [_Otp.atom("module"), _Otp.atom(value.name)])
+  let exports = list.map(
+    list.reverse(value.exports_reversed),
+    fn(item: Export) {
+      _Otp.tuple([_Otp.atom(item.name), _Otp.value(item.arity)])
+    }
+  )
+  let exported = _node(
+    "attribute",
+    1,
+    [_Otp.atom("export"), _Otp.value(exports)]
+  )
+  let functions = list.map(
+    list.reverse(value.functions_reversed),
+    fn(item: Function) {
+      _node("function", item.line, [
+        _Otp.atom(item.name),
+        _Otp.value(item.arity),
+        _Otp.value(list.map(item.clauses, fn(clause: Clause) { clause.term }))
+      ])
+    }
+  )
+  let attributes = list.reverse(value.attributes_reversed)
+  match value.source {
+    Some(path) -> {
+      let file = _node("attribute", 1, [
+        _Otp.atom("file"),
+        _Otp.tuple([_Otp.characters(path), _Otp.value(1)])
+      ])
+      [file, name, exported, ..list.concat(attributes, functions)]
+    }
+    None -> [name, exported, ..list.concat(attributes, functions)]
+  }
+}
+
+_node(tag: String, line: Int, fields: List(FormTerm)) -> FormTerm {
+  _Otp.tuple([_Otp.atom(tag), _Otp.value(line), ..fields])
+}
+
+/// A clause has patterns, guard alternatives and a sequence of expressions.
+/// Each inner guard list is a conjunction. The outer list is a disjunction.
+/// https://www.erlang.org/doc/apps/erts/absform.html#module-declarations-and-forms
+clause(
+  line: Int,
+  patterns: List(Pattern),
+  guards: List(List(Expr)),
+  body: List(Expr)
+) -> Clause {
+  Clause(_node("clause", line, [
+    _Otp.value(list.map(patterns, fn(pattern: Pattern) { pattern.term })),
+    _Otp.value(list.map(guards, _expressions)),
+    _Otp.value(_expressions(body))
+  ]))
+}
+
+_expressions(values: List(Expr)) -> List(FormTerm) {
+  list.map(values, fn(value: Expr) { value.term })
+}
+
+/// https://www.erlang.org/doc/apps/erts/absform.html#expressions
+integer(line: Int, value: Int) -> Expr {
+  Expr(_node("integer", line, [_Otp.value(value)]))
+}
+
+float(line: Int, value: Float) -> Expr {
+  Expr(_node("float", line, [_Otp.value(value)]))
+}
+
+atom(line: Int, value: String) -> Expr {
+  Expr(_node("atom", line, [_Otp.atom(value)]))
+}
+
+/// Erlang string literals evaluate to character lists.
+string(line: Int, value: String) -> Expr {
+  Expr(_node("string", line, [_Otp.characters(value)]))
+}
+
+/// A bitstring literal is distinct from an Erlang character list.
+bit_literal(line: Int, value: BitArray) -> Expr {
+  Expr(_Otp.bit_literal(line, value))
+}
+
+/// One segment of a binary/bitstring construction or pattern, e.g.
+/// `6:5`, `X:16/little-integer`, or `Rest/binary`. An empty type list
+/// means the segment uses Erlang's default type specifiers.
+/// https://www.erlang.org/doc/apps/erts/absform.html#expressions
+bitstring_segment(
+  line: Int,
+  value: Expr,
+  size: Option(Expr),
+  types: List(String)
+) -> BitstringSegment {
+  BitstringSegment(
+    _node("bin_element", line, [
+      value.term,
+      _size_term(size),
+      _type_term(types)
+    ])
+  )
+}
+
+/// A binary/bitstring value built from segments: `<<1, 6:5, "hi"/binary>>`.
+bitstring(line: Int, segments: List(BitstringSegment)) -> Expr {
+  Expr(
+    _node(
+      "bin",
+      line,
+      [_Otp.value(list.map(segments, fn(segment: BitstringSegment) {
+        segment.term
+      }))]
+    )
+  )
+}
+
+/// Pattern counterpart of `bitstring_segment`; the size, when present,
+/// is an integer or variable pattern.
+pattern_bitstring_segment(
+  line: Int,
+  value: Pattern,
+  size: Option(Pattern),
+  types: List(String)
+) -> BitstringSegment {
+  BitstringSegment(
+    _node("bin_element", line, [
+      value.term,
+      _size_term_patterns(size),
+      _type_term(types)
+    ])
+  )
+}
+
+/// Pattern counterpart of `bitstring`: `<<A:5, Rest/binary>>`.
+pattern_bitstring(line: Int, segments: List(BitstringSegment)) -> Pattern {
+  Pattern(
+    _node(
+      "bin",
+      line,
+      [_Otp.value(list.map(segments, fn(segment: BitstringSegment) {
+        segment.term
+      }))]
+    )
+  )
+}
+
+_size_term(size: Option(Expr)) -> FormTerm {
+  match size {
+    Some(value) -> value.term
+    None -> _Otp.atom("default")
+  }
+}
+
+_size_term_patterns(size: Option(Pattern)) -> FormTerm {
+  match size {
+    Some(value) -> value.term
+    None -> _Otp.atom("default")
+  }
+}
+
+_type_term(types: List(String)) -> FormTerm {
+  match types {
+    [] -> _Otp.atom("default")
+    _ -> _Otp.value(list.map(types, _Otp.atom))
+  }
+}
+
+variable(line: Int, name: String) -> Expr {
+  Expr(_node("var", line, [_Otp.atom(name)]))
+}
+
+tuple(line: Int, values: List(Expr)) -> Expr {
+  Expr(_node("tuple", line, [_Otp.value(_expressions(values))]))
+}
+
+nil(line: Int) -> Expr {
+  Expr(_node("nil", line, []))
+}
+
+cons(line: Int, head: Expr, tail: Expr) -> Expr {
+  Expr(_node("cons", line, [head.term, tail.term]))
+}
+
+proper_list(line: Int, values: List(Expr)) -> Expr {
+  list.fold(list.reverse(values), nil(line), fn(tail, head) {
+    cons(line, head, tail)
+  })
+}
+
+map(line: Int, fields: List(#(Expr, Expr))) -> Expr {
+  let pairs = list.map(fields, fn(field) {
+    let #(key, value) = field
+    _node("map_field_assoc", line, [key.term, value.term])
+  })
+  Expr(_node("map", line, [_Otp.value(pairs)]))
+}
+
+unary(line: Int, operator: String, value: Expr) -> Expr {
+  Expr(_node("op", line, [_Otp.atom(operator), value.term]))
+}
+
+binary(line: Int, operator: String, left: Expr, right: Expr) -> Expr {
+  Expr(_node("op", line, [_Otp.atom(operator), left.term, right.term]))
+}
+
+call(line: Int, target: Expr, arguments: List(Expr)) -> Expr {
+  Expr(_node("call", line, [target.term, _Otp.value(_expressions(arguments))]))
+}
+
+local_call(line: Int, name: String, arguments: List(Expr)) -> Expr {
+  call(line, atom(line, name), arguments)
+}
+
+remote_call(line: Int, module_name: String, name: String, arguments: List(Expr)) -> Expr {
+  let target = Expr(
+    _node(
+      "remote",
+      line,
+      [atom(line, module_name).term, atom(line, name).term]
+    )
+  )
+  call(line, target, arguments)
+}
+
+anonymous(line: Int, clauses: List(Clause)) -> Expr {
+  let body = _Otp.tuple(
+    [
+      _Otp.atom("clauses"),
+      _Otp.value(list.map(clauses, fn(item: Clause) { item.term }))
+    ]
+  )
+  Expr(_node("fun", line, [body]))
+}
+
+case_of(line: Int, value: Expr, clauses: List(Clause)) -> Expr {
+  Expr(
+    _node(
+      "case",
+      line,
+      [
+        value.term,
+        _Otp.value(list.map(clauses, fn(item: Clause) { item.term }))
+      ]
+    )
+  )
+}
+
+/// References to existing functions: the abstract forms behind
+/// Erlang's `fun Name/Arity` and `fun Module:Name/Arity` syntax.
+/// https://www.erlang.org/doc/apps/erts/absform.html#expressions
+fun_reference(line: Int, name: String, arity: Int) -> Expr {
+  Expr(
+    _node(
+      "fun",
+      line,
+      [_Otp.tuple([
+        _Otp.atom("function"),
+        _Otp.atom(name),
+        _Otp.value(arity)
+      ])]
+    )
+  )
+}
+
+fun_remote_reference(line: Int, module_name: String, name: String, arity: Int) -> Expr {
+  Expr(
+    _node(
+      "fun",
+      line,
+      [_Otp.tuple([
+        _Otp.atom("function"),
+        atom(line, module_name).term,
+        atom(line, name).term,
+        integer(line, arity).term
+      ])]
+    )
+  )
+}
+
+/// A named anonymous function: Erlang's `fun Name(Args) -> Body end`,
+/// whose name is bound inside the body for recursion.
+named_anonymous(line: Int, name: String, clauses: List(Clause)) -> Expr {
+  Expr(
+    _node(
+      "named_fun",
+      line,
+      [
+        _Otp.atom(name),
+        _Otp.value(list.map(clauses, fn(item: Clause) { item.term }))
+      ]
+    )
+  )
+}
+
+/// A map pattern: `#{Key1 := Pat1, Key2 := Pat2}` (exact fields, as in
+/// Erlang's `:=` map-pattern syntax).
+pattern_map(line: Int, fields: List(#(Pattern, Pattern))) -> Pattern {
+  let pairs = list.map(fields, fn(field) {
+    let #(key, value) = field
+    _node("map_field_exact", line, [key.term, value.term])
+  })
+  Pattern(_node("map", line, [_Otp.value(pairs)]))
+}
+
+/// Message send is just the `!` operator node; this reads better at
+/// call sites than `binary(line, "!", dest, message)`.
+send(line: Int, destination: Expr, message: Expr) -> Expr {
+  binary(line, "!", destination, message)
+}
+
+/// `receive` without a timeout clause.
+receive_of(line: Int, clauses: List(Clause)) -> Expr {
+  Expr(
+    _node(
+      "receive",
+      line,
+      [_Otp.value(list.map(clauses, fn(item: Clause) { item.term }))]
+    )
+  )
+}
+
+/// `receive ... after Timeout -> AfterBody end`. The after body is a
+/// plain expression sequence, not clauses.
+receive_after(
+  line: Int,
+  clauses: List(Clause),
+  timeout: Expr,
+  after_body: List(Expr)
+) -> Expr {
+  Expr(
+    _node(
+      "receive",
+      line,
+      [
+        _Otp.value(list.map(clauses, fn(item: Clause) { item.term })),
+        timeout.term,
+        _Otp.value(_expressions(after_body))
+      ]
+    )
+  )
+}
+
+/// `try Body of Clauses catch Handlers after After end`. Handler
+/// clauses take a single `{Class, Reason, Stack}` tuple pattern.
+try_of(
+  line: Int,
+  body: List(Expr),
+  clauses: List(Clause),
+  handlers: List(Clause),
+  after_body: List(Expr)
+) -> Expr {
+  Expr(
+    _node(
+      "try",
+      line,
+      [
+        _Otp.value(_expressions(body)),
+        _Otp.value(list.map(clauses, fn(item: Clause) { item.term })),
+        _Otp.value(list.map(handlers, fn(item: Clause) { item.term })),
+        _Otp.value(_expressions(after_body))
+      ]
+    )
+  )
+}
+
+bind(line: Int, pattern: Pattern, value: Expr) -> Expr {
+  Expr(_node("match", line, [pattern.term, value.term]))
+}
+
+/// Patterns have their own builders so that calls cannot appear as patterns.
+/// https://www.erlang.org/doc/apps/erts/absform.html#patterns
+pattern_variable(line: Int, name: String) -> Pattern {
+  Pattern(variable(line, name).term)
+}
+
+wildcard(line: Int) -> Pattern {
+  pattern_variable(line, "_")
+}
+
+/// A string literal as a pattern (an Erlang character list).
+pattern_string(line: Int, value: String) -> Pattern {
+  Pattern(string(line, value).term)
+}
+
+pattern_atom(line: Int, value: String) -> Pattern {
+  Pattern(atom(line, value).term)
+}
+
+pattern_integer(line: Int, value: Int) -> Pattern {
+  Pattern(integer(line, value).term)
+}
+
+pattern_tuple(line: Int, values: List(Pattern)) -> Pattern {
+  Pattern(_node("tuple", line, [_Otp.value(list.map(values, fn(item: Pattern) {
+    item.term
+  }))]))
+}
+
+pattern_nil(line: Int) -> Pattern {
+  Pattern(nil(line).term)
+}
+
+pattern_cons(line: Int, head: Pattern, tail: Pattern) -> Pattern {
+  Pattern(_node("cons", line, [head.term, tail.term]))
+}
+
+/// Render one Erlang term per form, in a format file:consult/1 can read.
+render(value: Module) -> Result(String, String) {
+  _Otp.render(_forms(value))
+}
+
+/// Encode the list of forms as Erlang External Term Format.
+encode(value: Module) -> Result(BitArray, String) {
+  _Otp.encode(_forms(value))
+}
+
+/// Call OTP's compiler directly. Preserve warning and error locations.
+/// https://www.erlang.org/doc/apps/compiler/compile.html#noenv_forms/2
+compile(value: Module) -> Result(Beam, CompileError) {
+  match _Otp.compile(_forms(value)) {
+    Ok(#(name, bytes, warnings)) -> Ok(
+      Beam(name, bytes, list.map(warnings, _message))
+    )
+    Error(#(errors, warnings)) -> Error(
+      CompileError(list.map(errors, _message), list.map(warnings, _message))
+    )
+  }
+}
+
+_message(value: #(String, Option(Int), Option(Int), String)) -> Message {
+  let #(file, line, column, text) = value
+  Message(file, line, column, text)
+}
+
+_attribute(line: Int, name: String, value: FormTerm) -> FormTerm {
+  _node("attribute", line, [_Otp.atom(name), value])
+}
+
+/// Add an attribute holding one Erlang literal, such as a behaviour name.
+attribute(line: Int, name: String, value: Expr) -> Declaration {
+  Declaration(_attribute(line, name, _Otp.literal(value.term)))
+}
+
+/// Declare functions made available as local calls from another module.
+import_functions(line: Int, module_name: String, items: List(Export)) -> Declaration {
+  let exports = list.map(items, fn(item: Export) {
+    _Otp.tuple([_Otp.atom(item.name), _Otp.value(item.arity)])
+  })
+  Declaration(
+    _attribute(
+      line,
+      "import",
+      _Otp.tuple([_Otp.atom(module_name), _Otp.value(exports)])
+    )
+  )
+}
+
+/// Keep both the source filename and the starting line of a file attribute.
+file(line: Int, path: String, first_line: Int) -> Declaration {
+  Declaration(
+    _attribute(
+      line,
+      "file",
+      _Otp.tuple([_Otp.characters(path), _Otp.value(first_line)])
+    )
+  )
+}
+
+/// A character literal carries one Unicode code point.
+character(line: Int, codepoint: Int) -> Expr {
+  Expr(_node("char", line, [_Otp.value(codepoint)]))
+}
+
+/// A character literal in a function head or another pattern.
+pattern_character(line: Int, codepoint: Int) -> Pattern {
+  Pattern(character(line, codepoint).term)
+}
+
+/// Match a floating-point literal.
+pattern_float(line: Int, value: Float) -> Pattern {
+  Pattern(float(line, value).term)
+}
+
+/// Give two patterns a name for the same matched term.
+pattern_alias(line: Int, left: Pattern, right: Pattern) -> Pattern {
+  Pattern(_node("match", line, [left.term, right.term]))
+}
+
+/// A constant unary expression in a pattern, such as a negative literal.
+pattern_unary(line: Int, operator: String, value: Pattern) -> Pattern {
+  Pattern(_node("op", line, [_Otp.atom(operator), value.term]))
+}
+
+/// A constant binary operator pattern, including literal list concatenation.
+pattern_binary(line: Int, operator: String, left: Pattern, right: Pattern) -> Pattern {
+  Pattern(_node("op", line, [_Otp.atom(operator), left.term, right.term]))
+}
+
+/// Map pattern keys can be guard expressions, while values remain patterns.
+pattern_map_keys(line: Int, fields: List(#(Expr, Pattern))) -> Pattern {
+  let pairs = list.map(fields, fn(field) {
+    _node("map_field_exact", line, [field.0.term, field.1.term])
+  })
+  Pattern(_node("map", line, [_Otp.value(pairs)]))
+}
+
+/// Build a segment with the full type specifier list, including `unit:N`.
+segment(line: Int, value: Expr, size: Option(Expr), types: List(BitstringType)) -> BitstringSegment {
+  BitstringSegment(
+    _node(
+      "bin_element",
+      line,
+      [value.term, _size_term(size), _segment_types(types)]
+    )
+  )
+}
+
+/// Match a segment whose length is an expression.
+pattern_segment(
+  line: Int,
+  value: Pattern,
+  size: Option(Expr),
+  types: List(BitstringType)
+) -> BitstringSegment {
+  BitstringSegment(
+    _node(
+      "bin_element",
+      line,
+      [value.term, _size_term(size), _segment_types(types)]
+    )
+  )
+}
+
+_segment_types(types: List(BitstringType)) -> FormTerm {
+  match types {
+    [] -> _Otp.atom("default")
+    _ -> _Otp.value(list.map(types, fn(item: BitstringType) { item.term }))
+  }
+}
+
+/// Call a function whose module and name are both expressions.
+remote_apply(
+  line: Int,
+  module_name: Expr,
+  function_name: Expr,
+  arguments: List(Expr)
+) -> Expr {
+  call(
+    line,
+    Expr(_node("remote", line, [module_name.term, function_name.term])),
+    arguments
+  )
+}
+
+/// Refer to a remote function with expression-valued module, name and arity.
+remote_fun(line: Int, module_name: Expr, name: Expr, arity: Expr) -> Expr {
+  Expr(
+    _node(
+      "fun",
+      line,
+      [
+        _Otp.tuple(
+          [_Otp.atom("function"), module_name.term, name.term, arity.term]
+        )
+      ]
+    )
+  )
+}
+
+/// Run a sequence inside an Erlang `begin … end` expression.
+block(line: Int, body: List(Expr)) -> Expr {
+  Expr(_node("block", line, [_Otp.value(_expressions(body))]))
+}
+
+/// Choose a body using guard-only clauses.
+if_of(line: Int, clauses: List(Clause)) -> Expr {
+  Expr(_node("if", line, [_clauses(clauses)]))
+}
+
+/// Catch using the standalone Erlang `catch` expression.
+catch_expression(line: Int, value: Expr) -> Expr {
+  Expr(_node("catch", line, [value.term]))
+}
+
+/// Match conditionally inside a `maybe` body.
+maybe_match(line: Int, pattern: Pattern, value: Expr) -> Expr {
+  Expr(_node("maybe_match", line, [pattern.term, value.term]))
+}
+
+/// A `maybe` body, with optional clauses for failed conditional matches.
+maybe(line: Int, body: List(Expr), otherwise: List(Clause)) -> Expr {
+  let body = _Otp.value(_expressions(body))
+  match otherwise {
+    [] -> Expr(_node("maybe", line, [body]))
+    _ -> Expr(
+      _node("maybe", line, [body, _node("else", line, [_clauses(otherwise)])])
+    )
+  }
+}
+
+_clauses(clauses: List(Clause)) -> FormTerm {
+  _Otp.value(list.map(clauses, fn(item: Clause) { item.term }))
+}
+
+/// Insert or replace a map association with `=>`.
+map_association(line: Int, key: Expr, value: Expr) -> MapField {
+  MapField(_node("map_field_assoc", line, [key.term, value.term]))
+}
+
+/// Update a key that must already exist, using `:=`.
+map_exact(line: Int, key: Expr, value: Expr) -> MapField {
+  MapField(_node("map_field_exact", line, [key.term, value.term]))
+}
+
+/// Apply several associations to an existing map.
+map_update(line: Int, value: Expr, fields: List(MapField)) -> Expr {
+  Expr(
+    _node(
+      "map",
+      line,
+      [
+        value.term,
+        _Otp.value(list.map(fields, fn(item: MapField) { item.term }))
+      ]
+    )
+  )
+}
+
+/// Keep a comprehension result only if this expression is true.
+filter(value: Expr) -> Qualifier {
+  Qualifier(value.term)
+}
+
+/// Read from a list. A strict generator raises on a nonmatching item.
+list_generator(line: Int, pattern: Pattern, source: Expr, strict: Bool) -> Qualifier {
+  let tag = match strict {
+    True -> "generate_strict"
+    False -> "generate"
+  }
+  Qualifier(_node(tag, line, [pattern.term, source.term]))
+}
+
+/// Read successive bitstring segments, optionally requiring all to match.
+bitstring_generator(line: Int, pattern: Pattern, source: Expr, strict: Bool) -> Qualifier {
+  let tag = match strict {
+    True -> "b_generate_strict"
+    False -> "b_generate"
+  }
+  Qualifier(_node(tag, line, [pattern.term, source.term]))
+}
+
+/// Read key-value pairs from a map.
+map_generator(
+  line: Int,
+  key: Pattern,
+  value: Pattern,
+  source: Expr,
+  strict: Bool
+) -> Qualifier {
+  let tag = match strict {
+    True -> "m_generate_strict"
+    False -> "m_generate"
+  }
+  let pair = _node("map_field_exact", line, [key.term, value.term])
+  Qualifier(_node(tag, line, [pair, source.term]))
+}
+
+/// Advance several generators together.
+zip(line: Int, generators: List(Qualifier)) -> Qualifier {
+  Qualifier(_node("zip", line, [_qualifiers(generators)]))
+}
+
+_qualifiers(items: List(Qualifier)) -> FormTerm {
+  _Otp.value(list.map(items, fn(item: Qualifier) { item.term }))
+}
+
+/// Collect results into a list. Multiple result expressions use OTP 29 forms.
+list_comprehension(line: Int, results: List(Expr), qualifiers: List(Qualifier)) -> Expr {
+  Expr(
+    _node(
+      "lc",
+      line,
+      [_one_or_many(_expressions(results)), _qualifiers(qualifiers)]
+    )
+  )
+}
+
+/// Collect result segments into a bitstring.
+bitstring_comprehension(line: Int, result: Expr, qualifiers: List(Qualifier)) -> Expr {
+  Expr(_node("bc", line, [result.term, _qualifiers(qualifiers)]))
+}
+
+/// Collect key-value associations into a map.
+map_comprehension(
+  line: Int,
+  results: List(MapField),
+  qualifiers: List(Qualifier)
+) -> Expr {
+  let pairs = list.map(results, fn(item: MapField) { item.term })
+  Expr(_node("mc", line, [_one_or_many(pairs), _qualifiers(qualifiers)]))
+}
+
+_one_or_many(values: List(FormTerm)) -> FormTerm {
+  match values {
+    [value] -> value
+    _ -> _Otp.value(values)
+  }
+}
+
+/// Declare one record field with an optional default and optional type.
+record_field(
+  line: Int,
+  name: String,
+  default: Option(Expr),
+  annotation: Option(TypeForm)
+) -> RecordField {
+  let name = atom(line, name).term
+  let field = match default {
+    None -> _node("record_field", line, [name])
+    Some(value) -> _node("record_field", line, [name, value.term])
+  }
+  match annotation {
+    None -> RecordField(field)
+    Some(value) -> RecordField(
+      _Otp.tuple([_Otp.atom("typed_record_field"), field, value.term])
+    )
+  }
+}
+
+/// Declare a record before the functions that use it.
+record_declaration(line: Int, name: String, fields: List(RecordField)) -> Declaration {
+  let fields = list.map(fields, fn(item: RecordField) { item.term })
+  Declaration(
+    _attribute(
+      line,
+      "record",
+      _Otp.tuple([_Otp.atom(name), _Otp.value(fields)])
+    )
+  )
+}
+
+/// Set a named field, or use `_` to supply a default for the other fields.
+record_value(line: Int, name: String, value: Expr) -> RecordValue {
+  RecordValue(
+    _node("record_field", line, [_record_label(line, name), value.term])
+  )
+}
+
+/// Match a named field in a record pattern.
+record_pattern_value(line: Int, name: String, value: Pattern) -> RecordValue {
+  RecordValue(
+    _node("record_field", line, [_record_label(line, name), value.term])
+  )
+}
+
+_record_label(line: Int, name: String) -> FormTerm {
+  match name {
+    "_" -> variable(line, name).term
+    _ -> atom(line, name).term
+  }
+}
+
+_record_values(fields: List(RecordValue)) -> FormTerm {
+  _Otp.value(list.map(fields, fn(item: RecordValue) { item.term }))
+}
+
+/// Construct a record from its field assignments.
+record(line: Int, name: String, fields: List(RecordValue)) -> Expr {
+  Expr(_node("record", line, [_Otp.atom(name), _record_values(fields)]))
+}
+
+/// Match a record and its selected fields.
+pattern_record(line: Int, name: String, fields: List(RecordValue)) -> Pattern {
+  Pattern(record(line, name, fields).term)
+}
+
+/// Copy a record while replacing selected fields.
+record_update(line: Int, value: Expr, name: String, fields: List(RecordValue)) -> Expr {
+  Expr(
+    _node("record", line, [value.term, _Otp.atom(name), _record_values(fields)])
+  )
+}
+
+/// Read a field from a record expression.
+record_access(line: Int, value: Expr, name: String, field: String) -> Expr {
+  Expr(
+    _node(
+      "record_field",
+      line,
+      [value.term, _Otp.atom(name), atom(line, field).term]
+    )
+  )
+}
+
+/// The tuple position assigned to a record field.
+record_index(line: Int, name: String, field: String) -> Expr {
+  Expr(_node("record_index", line, [_Otp.atom(name), atom(line, field).term]))
+}
+
+/// Match the numeric index assigned to a record field.
+pattern_record_index(line: Int, name: String, field: String) -> Pattern {
+  Pattern(record_index(line, name, field).term)
+}
+
+_types(values: List(TypeForm)) -> List(FormTerm) {
+  list.map(values, fn(item: TypeForm) { item.term })
+}
+
+/// A built-in type application, such as `integer()` or `list(T)`.
+builtin_type(line: Int, name: String, arguments: List(TypeForm)) -> TypeForm {
+  _type(line, name, _Otp.value(_types(arguments)))
+}
+
+_type(line: Int, name: String, arguments: FormTerm) -> TypeForm {
+  TypeForm(_node("type", line, [_Otp.atom(name), arguments]))
+}
+
+/// Refer to a type parameter.
+type_variable(line: Int, name: String) -> TypeForm {
+  TypeForm(variable(line, name).term)
+}
+
+/// An atom singleton type.
+type_atom(line: Int, name: String) -> TypeForm {
+  TypeForm(atom(line, name).term)
+}
+
+/// An integer singleton type, also used in range and bitstring types.
+type_integer(line: Int, value: Int) -> TypeForm {
+  TypeForm(integer(line, value).term)
+}
+
+/// A character singleton type.
+type_character(line: Int, codepoint: Int) -> TypeForm {
+  TypeForm(character(line, codepoint).term)
+}
+
+/// Attach a name to a type in a specification.
+annotated_type(line: Int, name: String, value: TypeForm) -> TypeForm {
+  TypeForm(
+    _node(
+      "ann_type",
+      line,
+      [_Otp.value([type_variable(line, name).term, value.term])]
+    )
+  )
+}
+
+/// An integer-valued unary type expression.
+type_unary(line: Int, operator: String, value: TypeForm) -> TypeForm {
+  TypeForm(_node("op", line, [_Otp.atom(operator), value.term]))
+}
+
+/// An integer-valued binary type expression.
+type_binary(line: Int, operator: String, left: TypeForm, right: TypeForm) -> TypeForm {
+  TypeForm(_node("op", line, [_Otp.atom(operator), left.term, right.term]))
+}
+
+/// Refer to a type in the current module.
+user_type(line: Int, name: String, arguments: List(TypeForm)) -> TypeForm {
+  TypeForm(
+    _node("user_type", line, [_Otp.atom(name), _Otp.value(_types(arguments))])
+  )
+}
+
+/// Refer to an exported type from another module.
+remote_type(
+  line: Int,
+  module_name: String,
+  name: String,
+  arguments: List(TypeForm)
+) -> TypeForm {
+  TypeForm(
+    _node(
+      "remote_type",
+      line,
+      [
+        _Otp.value(
+          [
+            atom(line, module_name).term,
+            atom(line, name).term,
+            _Otp.value(_types(arguments))
+          ]
+        )
+      ]
+    )
+  )
+}
+
+/// A type matching maps of any shape.
+any_map_type(line: Int) -> TypeForm {
+  _type(line, "map", _Otp.atom("any"))
+}
+
+/// A type matching tuples of any arity.
+any_tuple_type(line: Int) -> TypeForm {
+  _type(line, "tuple", _Otp.atom("any"))
+}
+
+/// A map type association with an optional or required key.
+map_field_type(line: Int, key: TypeForm, value: TypeForm, required: Bool) -> TypeForm {
+  let name = match required {
+    True -> "map_field_exact"
+    False -> "map_field_assoc"
+  }
+  builtin_type(line, name, [key, value])
+}
+
+/// Restrict one field of a record type.
+record_field_type(line: Int, name: String, value: TypeForm) -> TypeForm {
+  builtin_type(line, "field_type", [type_atom(line, name), value])
+}
+
+/// Restrict a record type by listing its refined fields.
+record_type(line: Int, name: String, fields: List(TypeForm)) -> TypeForm {
+  builtin_type(line, "record", [type_atom(line, name), ..fields])
+}
+
+/// A function signature with a known argument list.
+function_type(line: Int, parameters: List(TypeForm), result: TypeForm) -> TypeForm {
+  builtin_type(line, "fun", [builtin_type(line, "product", parameters), result])
+}
+
+/// A function type with unrestricted arguments and a specified result.
+any_arguments_type(line: Int, result: TypeForm) -> TypeForm {
+  builtin_type(
+    line,
+    "fun",
+    [TypeForm(_node("type", line, [_Otp.atom("any")])), result]
+  )
+}
+
+/// One subtype constraint in a `when` clause.
+type_constraint(line: Int, variable_name: String, value: TypeForm) -> TypeForm {
+  _type(
+    line,
+    "constraint",
+    _Otp.value(
+      [
+        atom(line, "is_subtype").term,
+        _Otp.value([type_variable(line, variable_name).term, value.term])
+      ]
+    )
+  )
+}
+
+/// A function signature with a list of subtype constraints.
+constrained_type(line: Int, signature: TypeForm, constraints: List(TypeForm)) -> TypeForm {
+  _type(
+    line,
+    "bounded_fun",
+    _Otp.value([signature.term, _Otp.value(_types(constraints))])
+  )
+}
+
+/// Give a name to a type. Set `opaque` to hide its representation from callers.
+type_declaration(
+  line: Int,
+  name: String,
+  parameters: List(String),
+  value: TypeForm,
+  opaque: Bool
+) -> Declaration {
+  let tag = match opaque {
+    True -> "opaque"
+    False -> "type"
+  }
+  let parameters = list.map(parameters, fn(parameter) {
+    type_variable(line, parameter).term
+  })
+  Declaration(
+    _attribute(
+      line,
+      tag,
+      _Otp.tuple([_Otp.atom(name), value.term, _Otp.value(parameters)])
+    )
+  )
+}
+
+/// Attach overloads to a local or remote function signature.
+specification(
+  line: Int,
+  module_name: Option(String),
+  name: String,
+  arity: Int,
+  signatures: List(TypeForm)
+) -> Declaration {
+  let target = match module_name {
+    None -> _Otp.tuple([_Otp.atom(name), _Otp.value(arity)])
+    Some(module_name) -> _Otp.tuple(
+      [_Otp.atom(module_name), _Otp.atom(name), _Otp.value(arity)]
+    )
+  }
+  _signature(line, "spec", target, signatures)
+}
+
+/// Declare a behaviour callback and its accepted signatures.
+callback(line: Int, name: String, arity: Int, signatures: List(TypeForm)) -> Declaration {
+  _signature(
+    line,
+    "callback",
+    _Otp.tuple([_Otp.atom(name), _Otp.value(arity)]),
+    signatures
+  )
+}
+
+_signature(line: Int, tag: String, target: FormTerm, signatures: List(TypeForm)) -> Declaration {
+  Declaration(
+    _attribute(line, tag, _Otp.tuple([target, _Otp.value(_types(signatures))]))
+  )
+}
