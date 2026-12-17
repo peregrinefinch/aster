@@ -21,6 +21,11 @@ parse([{dot, _} = Dot | Rest], Reversed) ->
     [Form | parse(Rest, [])];
 parse([Token | Rest], Reversed) -> parse(Rest, [Token | Reversed]).
 
+without_annotations({attribute, Anno, native_record, Fields}) ->
+    %% OTP 29's annotation walker visits fields under the traditional tag.
+    {attribute, 0, record, Normalized} =
+        erl_parse:map_anno(fun(_) -> 0 end, {attribute, Anno, record, Fields}),
+    {attribute, 0, native_record, Normalized};
 without_annotations(Form) ->
     normalize_record_access(erl_parse:map_anno(fun(_) -> 0 end, Form)).
 

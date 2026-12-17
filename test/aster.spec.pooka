@@ -483,3 +483,46 @@ test "map types distinguish required keys from optional keys" {
     "-type counted() :: #{count := integer(), max => integer()}."
   )
 }
+
+test "native record declarations and anonymous operations agree with OTP" {
+  let record = aster.native_record_declaration(1, "pair", [
+    aster.record_field(1, "left", Some(aster.integer(1, 0)), None)
+  ])
+  let exported = aster.export_records(1, ["pair"])
+  let imported = aster.import_records(1, "provider", ["other"])
+  let fields = [aster.record_value(1, "left", aster.integer(1, 42))]
+  let created = aster.construct_record(1, aster.local_record("pair"), [])
+  let updated = aster.update_record(
+    1,
+    created,
+    aster.anonymous_record(),
+    fields
+  )
+  let result = aster.access_record(1, updated, aster.anonymous_record(), "left")
+  let program = aster.empty_module("coverage")
+    .with_declaration(record)
+    .with_declaration(exported)
+    .with_declaration(imported)
+    .with_function(_function("go", [], [result]))
+  _matches_parser(
+    program,
+    "-record #pair{left = 0}.\n-export_record([pair]).\n-import_record(provider,[other]).\ngo() -> ((#pair{})#_{left = 42})#_.left."
+  )
+}
+
+test "qualified native record matching and access agree with OTP" {
+  let name = aster.qualified_record("provider", "pair")
+  let field = aster.record_pattern_value(1, "left", aster.wildcard(1))
+  let pattern = aster.pattern_alias(
+    1,
+    aster.pattern_variable(1, "R"),
+    aster.match_record(1, name, [field])
+  )
+  let access = aster.access_record(1, aster.variable(1, "R"), name, "left")
+  let program = aster.empty_module("coverage")
+    .with_function(_function("go", [pattern], [access]))
+  _matches_parser(
+    program,
+    "go(R = #provider:pair{left = _}) -> R#provider:pair.left."
+  )
+}

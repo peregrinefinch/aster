@@ -911,16 +911,43 @@ record_field(
   }
 }
 
-/// Declare a record before the functions that use it.
+/// Declare a tuple-backed record before the functions that use it.
 record_declaration(line: Int, name: String, fields: List(RecordField)) -> Declaration {
+  _record_declaration(line, "record", name, fields)
+}
+
+/// Declare a native record before construction in its defining module.
+/// https://www.erlang.org/eeps/eep-0079
+native_record_declaration(line: Int, name: String, fields: List(RecordField)) -> Declaration {
+  _record_declaration(line, "native_record", name, fields)
+}
+
+_record_declaration(
+  line: Int,
+  tag: String,
+  name: String,
+  fields: List(RecordField)
+) -> Declaration {
   let fields = list.map(fields, fn(item: RecordField) { item.term })
   Declaration(
-    _attribute(
-      line,
-      "record",
-      _Otp.tuple([_Otp.atom(name), _Otp.value(fields)])
-    )
+    _attribute(line, tag, _Otp.tuple([_Otp.atom(name), _Otp.value(fields)]))
   )
+}
+
+/// Export a native record so other Erlang modules can construct it.
+export_records(line: Int, names: List(String)) -> Declaration {
+  Declaration(
+    _attribute(line, "export_record", _Otp.value(list.map(names, _Otp.atom)))
+  )
+}
+
+/// Make external native records available without module qualifiers.
+import_records(line: Int, module_name: String, names: List(String)) -> Declaration {
+  Declaration(_attribute(
+    line,
+    "import_record",
+    _Otp.tuple([_Otp.atom(module_name), _Otp.value(list.map(names, _Otp.atom))])
+  ))
 }
 
 /// Set a named field, or use `_` to supply a default for the other fields.
@@ -948,31 +975,66 @@ _record_values(fields: List(RecordValue)) -> FormTerm {
   _Otp.value(list.map(fields, fn(item: RecordValue) { item.term }))
 }
 
-/// Construct a record from its field assignments.
+/// A local, module-qualified, or anonymous record reference.
+class RecordName(term: FormTerm)
+
+local_record(name: String) -> RecordName {
+  RecordName(_Otp.atom(name))
+}
+
+qualified_record(module_name: String, name: String) -> RecordName {
+  RecordName(_Otp.tuple([_Otp.atom(module_name), _Otp.atom(name)]))
+}
+
+/// An anonymous native record operation uses field names alone.
+anonymous_record() -> RecordName {
+  RecordName(_Otp.value([]))
+}
+
+/// Construct a locally named record from its field assignments.
 record(line: Int, name: String, fields: List(RecordValue)) -> Expr {
-  Expr(_node("record", line, [_Otp.atom(name), _record_values(fields)]))
+  construct_record(line, local_record(name), fields)
+}
+
+/// Construct a record by its local or qualified name.
+construct_record(line: Int, name: RecordName, fields: List(RecordValue)) -> Expr {
+  Expr(_node("record", line, [name.term, _record_values(fields)]))
 }
 
 /// Match a record and its selected fields.
 pattern_record(line: Int, name: String, fields: List(RecordValue)) -> Pattern {
-  Pattern(record(line, name, fields).term)
+  match_record(line, local_record(name), fields)
+}
+
+/// Match a local, qualified, or anonymous record.
+match_record(line: Int, name: RecordName, fields: List(RecordValue)) -> Pattern {
+  Pattern(construct_record(line, name, fields).term)
+}
+
+/// Copy a locally named record while replacing selected fields.
+record_update(line: Int, value: Expr, name: String, fields: List(RecordValue)) -> Expr {
+  update_record(line, value, local_record(name), fields)
 }
 
 /// Copy a record while replacing selected fields.
-record_update(line: Int, value: Expr, name: String, fields: List(RecordValue)) -> Expr {
-  Expr(
-    _node("record", line, [value.term, _Otp.atom(name), _record_values(fields)])
-  )
+update_record(
+  line: Int,
+  value: Expr,
+  name: RecordName,
+  fields: List(RecordValue)
+) -> Expr {
+  Expr(_node("record", line, [value.term, name.term, _record_values(fields)]))
 }
 
-/// Read a field from a record expression.
+/// Read a field from a locally named record.
 record_access(line: Int, value: Expr, name: String, field: String) -> Expr {
+  access_record(line, value, local_record(name), field)
+}
+
+/// Read a field by local name, qualified name, or anonymous reference.
+access_record(line: Int, value: Expr, name: RecordName, field: String) -> Expr {
   Expr(
-    _node(
-      "record_field",
-      line,
-      [value.term, _Otp.atom(name), atom(line, field).term]
-    )
+    _node("record_field", line, [value.term, name.term, atom(line, field).term])
   )
 }
 
