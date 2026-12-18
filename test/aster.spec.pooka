@@ -526,3 +526,46 @@ test "qualified native record matching and access agree with OTP" {
     "go(R = #provider:pair{left = _}) -> R#provider:pair.left."
   )
 }
+
+test "qualified native record types and field refinements agree with OTP" {
+  let field = aster.record_field_type(
+    1,
+    "left",
+    aster.builtin_type(1, "integer", [])
+  )
+  let record = aster.qualified_record_type(1, "provider", "pair", [field])
+  let program = aster.empty_module("coverage")
+    .with_declaration(
+    aster.type_declaration(1, "imported_pair", [], record, False)
+  )
+  _matches_parser(
+    program,
+    "-type imported_pair() :: #provider:pair{left :: integer()}."
+  )
+}
+
+test "quoted underscore fields emit atom labels in native record forms" {
+  let declaration = aster.native_record_declaration(1, "r", [
+    aster.record_field(1, "_", Some(aster.integer(1, 0)), None)
+  ])
+  let field = aster.named_record_value(1, "_", aster.integer(1, 42))
+  let pattern = aster.named_record_pattern_value(
+    1,
+    "_",
+    aster.pattern_variable(1, "X")
+  )
+  let program = aster.empty_module("coverage")
+    .with_declaration(declaration)
+    .with_function(_function("make", [], [aster.record(1, "r", [field])]))
+    .with_function(
+    _function(
+      "read",
+      [aster.pattern_record(1, "r", [pattern])],
+      [aster.variable(1, "X")]
+    )
+  )
+  _matches_parser(
+    program,
+    "-record #r{'_'=0}.\nmake() -> #r{'_'=42}.\nread(#r{'_'=X}) -> X."
+  )
+}
