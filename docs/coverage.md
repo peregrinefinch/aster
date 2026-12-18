@@ -20,3 +20,11 @@ union or a range, pass `"union"` or `"range"` and the component types to
 Aster generates source line annotations. Column and other annotation metadata,
 preprocessor output markers such as EOF, and parser error and warning tuples
 are outside this API. Compilation diagnostics are returned by `compile`.
+
+## OTP 29 native records
+
+Use `native_record_declaration` to define a native record and
+`export_records` or `import_records` for module visibility. Record
+operations accept local or qualified names. Field access, updates, and
+patterns also accept `anonymous_record()`. The forms are tested against
+OTP's parser and compiler. [Native record reference](https://www.erlang.org/docs/29/system/ref_man_native_records.html)
