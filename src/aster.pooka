@@ -964,6 +964,16 @@ record_pattern_value(line: Int, name: String, value: Pattern) -> RecordValue {
   )
 }
 
+/// Set a literal atom field, including the atom '_'.
+named_record_value(line: Int, name: String, value: Expr) -> RecordValue {
+  RecordValue(_node("record_field", line, [atom(line, name).term, value.term]))
+}
+
+/// Match a literal atom field, including the atom '_'.
+named_record_pattern_value(line: Int, name: String, value: Pattern) -> RecordValue {
+  RecordValue(_node("record_field", line, [atom(line, name).term, value.term]))
+}
+
 _record_label(line: Int, name: String) -> FormTerm {
   match name {
     "_" -> variable(line, name).term
@@ -1160,6 +1170,20 @@ record_field_type(line: Int, name: String, value: TypeForm) -> TypeForm {
 /// Restrict a record type by listing its refined fields.
 record_type(line: Int, name: String, fields: List(TypeForm)) -> TypeForm {
   builtin_type(line, "record", [type_atom(line, name), ..fields])
+}
+
+/// Refer to a native record exported by another module, with optional field refinements.
+/// https://www.erlang.org/docs/29/system/ref_man_native_records.html
+qualified_record_type(
+  line: Int,
+  module_name: String,
+  name: String,
+  fields: List(TypeForm)
+) -> TypeForm {
+  let reference = TypeForm(
+    tuple(line, [atom(line, module_name), atom(line, name)]).term
+  )
+  builtin_type(line, "record", [reference, ..fields])
 }
 
 /// A function signature with a known argument list.
