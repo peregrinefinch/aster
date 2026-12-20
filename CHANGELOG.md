@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 - 2026-12-20
 
 - Build module-qualified native record types with optional field refinements.
 - Build record assignments and patterns with a literal underscore field.
